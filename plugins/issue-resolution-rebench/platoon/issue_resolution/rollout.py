@@ -283,6 +283,7 @@ async def run_rollout(task: Task, config: RolloutConfig) -> dict | TrajectoryCol
             immediate_regression_penalty=bool(
                 config.extra.get("immediate_regression_penalty", False)),
             file_editor_penalty=float(config.extra.get("file_editor_penalty", 0.05)),
+            full_localization_when_resolved=bool(config.extra.get("full_localization_when_resolved", False)),
             reward_artifact_dir=config.output_dir,
         )
         agent_init_s = time.perf_counter() - agent_init_start

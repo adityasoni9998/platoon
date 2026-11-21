@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import multiprocessing
 import uuid
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import (
@@ -118,8 +122,20 @@ class TinkerLLM(CustomLLM):
         top_k: int = -1,
         top_p: float = 1.0,
         context_window_length: int | None = None,
+        render_processes: int = 0,
+        renderer_name: str | None = None,
+        renderer_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        """Initialize the TinkerLLM."""
+        """Initialize the TinkerLLM.
+
+        With render_processes > 0, async calls render their prompts in that many worker processes,
+        each holding the same renderer (rebuilt from model_name, renderer_name and renderer_kwargs),
+        so tokenization no longer holds this process's GIL. 0 renders on a thread, as before.
+        """
+        if render_processes < 0:
+            raise ValueError(f"render_processes must be >= 0, got {render_processes}")
+        if render_processes and renderer_name is None:
+            raise ValueError("render_processes needs renderer_name to rebuild the renderer in the workers")
         self.model_name = model_name
         self.renderer = renderer
         self.tokenizer = tokenizer
@@ -129,6 +145,10 @@ class TinkerLLM(CustomLLM):
         self.top_k = top_k
         self.top_p = top_p
         self.context_window_length = context_window_length
+        self.render_processes = render_processes
+        self.renderer_name = renderer_name
+        self.renderer_kwargs = dict(renderer_kwargs or {})
+        self._render_pool: ProcessPoolExecutor | None = None
         self._version: int = 0
 
     @property
@@ -308,6 +328,40 @@ class TinkerLLM(CustomLLM):
             canonical_messages = self._prepare_messages_with_tools(canonical_messages, tools)
         return self.renderer.build_generation_prompt(canonical_messages)
 
+    def _get_render_pool(self) -> ProcessPoolExecutor:
+        # Created on first use, so processes that only import this module start no workers.
+        # spawn: the trainer runs threads, which fork would copy in an arbitrary state.
+        if self._render_pool is None:
+            self._render_pool = ProcessPoolExecutor(
+                max_workers=self.render_processes,
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=_init_render_worker,
+                initargs=(self.model_name, self.renderer_name, self.renderer_kwargs),
+            )
+        return self._render_pool
+
+    async def _render_prompt(self, kwargs: Dict[str, Any]) -> ModelInput:
+        """Run _prepare_model_input on a thread, or in a worker process with render_processes."""
+        if not self.render_processes:
+            return await asyncio.to_thread(self._prepare_model_input, **kwargs)
+        # _prepare_model_input reads only the messages and the tools; litellm's other arguments
+        # (its logging object and clients) cannot be pickled.
+        optional_params = cast(Dict[str, Any], kwargs.get("optional_params", {}))
+        worker_params = {"tools": optional_params["tools"]} if "tools" in optional_params else {}
+        pool = self._get_render_pool()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                pool, _render_in_worker, kwargs.get("messages"), worker_params
+            )
+        except BrokenProcessPool:
+            # A worker died. Render this call here so the request still succeeds, and start a
+            # fresh pool on the next call.
+            logger.exception("Prompt render worker pool broke; rendering on a thread and restarting the pool")
+            if self._render_pool is pool:
+                self._render_pool = None
+            pool.shutdown(wait=False, cancel_futures=True)
+            return await asyncio.to_thread(self._prepare_model_input, **kwargs)
+
     def _parse_response(self, model_input: ModelInput, response: SampleResponse) -> ModelResponse:
         """Tinker Response -> LiteLLM Response.
 
@@ -409,7 +463,7 @@ class TinkerLLM(CustomLLM):
         stop_sequences = self._get_optional_params(
             kwargs, ["stop"], list, lambda x: True, self.renderer.get_stop_sequences()
         )
-        model_input = await asyncio.to_thread(self._prepare_model_input, **kwargs)
+        model_input = await self._render_prompt(kwargs)
         self._check_context_window_length(model_input, max_tokens)
         params = SamplingParams(
             max_tokens=max_tokens,
@@ -507,24 +561,28 @@ class ModelInfo:
     api_key: str
 
 
-def register_tinker_llm(
+# The renderer of a prompt render worker process (TinkerLLM.render_processes).
+_render_worker_llm: TinkerLLM | None = None
+
+
+def _init_render_worker(model_name: str, renderer_name: str, renderer_kwargs: dict[str, Any]) -> None:
+    global _render_worker_llm
+    tokenizer, renderer = build_renderer(model_name, renderer_name, renderer_kwargs)
+    # Only _prepare_model_input runs here, which needs no sampling client.
+    _render_worker_llm = TinkerLLM(model_name=model_name, renderer=renderer, tokenizer=tokenizer, sampling_client=None)
+
+
+def _render_in_worker(messages: Any, optional_params: Dict[str, Any]) -> ModelInput:
+    assert _render_worker_llm is not None, "render worker was not initialized"
+    return _render_worker_llm._prepare_model_input(messages=messages, optional_params=optional_params)
+
+
+def build_renderer(
     model_name: str,
     renderer_name: str,
-    context_window_length: int | None = None,
     renderer_kwargs: dict[str, Any] | None = None,
-) -> ModelInfo:
-    """
-    Register the TinkerLLMProxy as a custom provider in LiteLLM.
-
-    Args:
-        model_name: HuggingFace model identifier (e.g., "Qwen/Qwen3-30B-A3B-Instruct-2507").
-        renderer_name: Renderer type for prompt formatting (e.g., "qwen3", "qwen3_instruct").
-        context_window_length: Context window length for the model. Defaults to None.
-        renderer_kwargs: Optional renderer attribute overrides applied after construction.
-    """
-    service_client = tinker.ServiceClient()
-    sampling_client = service_client.create_sampling_client(base_model=model_name)
-
+) -> tuple[PreTrainedTokenizer, Renderer]:
+    """The tokenizer and renderer for a model: the trainer's and its render workers' alike."""
     tokenizer = get_tokenizer(model_name)
     image_processor = None
     try:
@@ -544,6 +602,29 @@ def register_tinker_llm(
         if not hasattr(renderer, key):
             raise ValueError(f"Renderer '{renderer_name}' does not support renderer_kwargs['{key}']")
         setattr(renderer, key, value)
+    return tokenizer, renderer
+
+
+def register_tinker_llm(
+    model_name: str,
+    renderer_name: str,
+    context_window_length: int | None = None,
+    renderer_kwargs: dict[str, Any] | None = None,
+    render_processes: int = 0,
+) -> ModelInfo:
+    """
+    Register the TinkerLLMProxy as a custom provider in LiteLLM.
+
+    Args:
+        model_name: HuggingFace model identifier (e.g., "Qwen/Qwen3-30B-A3B-Instruct-2507").
+        renderer_name: Renderer type for prompt formatting (e.g., "qwen3", "qwen3_instruct").
+        context_window_length: Context window length for the model. Defaults to None.
+        renderer_kwargs: Optional renderer attribute overrides applied after construction.
+        render_processes: Worker processes that render prompts for async calls (0: a thread, as before).
+    """
+    service_client = tinker.ServiceClient()
+    sampling_client = service_client.create_sampling_client(base_model=model_name)
+    tokenizer, renderer = build_renderer(model_name, renderer_name, renderer_kwargs)
 
     tinker_llm = TinkerLLM(
         model_name=model_name,
@@ -551,6 +632,9 @@ def register_tinker_llm(
         renderer=renderer,
         tokenizer=tokenizer,
         context_window_length=context_window_length,
+        render_processes=render_processes,
+        renderer_name=renderer_name,
+        renderer_kwargs=renderer_kwargs,
     )
     tinker_llm.rewrite_litellm_custom_providers()
     base_url = "None"

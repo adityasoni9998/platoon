@@ -5,7 +5,11 @@
 #     agent-error penalties stay at 0.05.
 #   - ppo.immediate_rewards: true (pt3jjxi1 passed it on the command line): the three tool penalties are discounted
 #     with gamma=0, so each lands only on its own turn; all other rewards keep gamma=0.99.
-# Unchanged: CISPO actor with a fresh turn-level critic (12 warmup batches), turn rewards 0.30 localization + 0.70
+# Added after ysx5uom4: full_localization_when_resolved: true. A patch that resolves the task gets localization
+# credit 1, so a valid fix outside the gold locations is not penalised; a later break takes the credit back.
+# Also after ysx5uom4: 15 critic warmup batches (was 12) and a checkpoint every 15 batches (was 10), so checkpoint
+# 15(k+1) holds 15k actor updates and lines up with a critic-free run's checkpoint 15k; render_processes: 16.
+# Unchanged: CISPO actor with a fresh turn-level critic, turn rewards 0.30 localization + 0.70
 # testing with immediate_regression_penalty, gamma=0.99, lambda=1, 75 turns, 4096 output tokens in a 65K context,
 # default2.j2 prompt, B512 x 1 rollout.
 train:
@@ -13,6 +17,8 @@ train:
   model_name: Qwen/Qwen3-4B-Instruct-2507
   renderer_name: qwen3_instruct_exact
   context_window_length: 65000
+  # Worker processes that tokenize the proxy's prompts, off the trainer's GIL.
+  render_processes: 16
   batch_size: 512
   extra_rollout_groups: 0
   rollout_tail_tolerance_pct: 0.0  # Wait for all 512 slots: stale results that fill tail slots ratchet the stale count up.
@@ -44,8 +50,9 @@ train:
     advantage_normalization: batch
     actor_epochs: 1
     critic_epochs: 1
-    critic_warmup_batches: 12  # One loader epoch: floor(6542 / 512), with drop_last=True.
-    # K=4 gives 48 critic optimizer updates across those 12 warmup batches.
+    # 15 batches (about 1.2 passes over the 6542 tasks) so actor updates line up with the 15-batch checkpoints.
+    critic_warmup_batches: 15
+    # K=4 gives 60 critic optimizer updates across those 15 warmup batches.
     critic:
       value_clip: 0.2
       num_minibatches: 4
@@ -80,6 +87,7 @@ train:
         user_prompt: default2.j2
         test_run_reward: 0.0
         file_editor_penalty: 0.01
+        full_localization_when_resolved: true
         immediate_regression_penalty: true
         use_binary_reward: false
       inference_params:
@@ -92,9 +100,9 @@ eval:
 
 checkpoint:
   strategy: step
-  # Counts trainer batches, including the 12 critic-only warmup batches.
-  # The first scheduled save is during critic warmup.
-  every: 10
+  # Counts trainer batches, including the 15 critic-only warmup batches: the first scheduled save (batch 15)
+  # holds the base actor and the warmed-up critic; checkpoint 15(k+1) holds 15k actor updates.
+  every: 15
   load_checkpoint_path: null
 
 watchdog:
@@ -110,7 +118,7 @@ stats:
     mode: online
     project: issue_resolution-miles
     entity: null
-    tags: [issue_resolution, swe_rebench, tinker, cispo, critic, k4, turn_critic, turn_rewards, prompt_default2, no_test_run_reward, fe_penalty_001, immediate_penalties, immediate_regression, gamma099]
+    tags: [issue_resolution, swe_rebench, tinker, cispo, critic, k4, turn_critic, turn_rewards, prompt_default2, no_test_run_reward, fe_penalty_001, immediate_penalties, immediate_regression, gamma099, loc_full_when_resolved, critic_warmup15, ckpt_every15, render_processes16]
 
 inference_tunnel:
   backend: none

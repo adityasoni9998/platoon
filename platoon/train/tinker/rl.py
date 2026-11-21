@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import tinker
 import torch
 from datasets import Dataset
@@ -217,6 +218,22 @@ class TerminateEvalLoop(Exception):
 
 
 class PlatoonTinkerDataloader:
+    """Batches of task rows, epoch after epoch.
+
+    Shuffled (``shuffle_seed`` set): the rows are read as one long sequence of shuffled passes over the
+    dataset, pass ``p`` being ``dataset.shuffle(seed=shuffle_seed + 101 * p)``'s order, and batch ``b``
+    holds that sequence's rows ``b * batch_size`` up to ``(b + 1) * batch_size``. So epoch 0 is the
+    first pass, as before; with ``drop_last``, the rows left over at the end of a pass start the next
+    epoch instead of being left out of every one, and each epoch is ordered differently. A batch depends
+    only on its number, so a resumed run draws the batches the run it resumes would have drawn. Without
+    ``drop_last``, epoch ``e`` is exactly pass ``e``, and its last batch may be partial.
+
+    Unshuffled (``shuffle_seed=None``): the rows in dataset order, the same every epoch.
+    """
+
+    # Seed stride between passes, as in upstream platoon's dataloader (platoon/train/dataset_order.py).
+    PASS_SEED_STRIDE = 101
+
     def __init__(
         self,
         dataset: Dataset,
@@ -224,25 +241,47 @@ class PlatoonTinkerDataloader:
         shuffle_seed: int | None = 42,
         drop_last: bool = True,
     ):
-        if shuffle_seed is not None:
-            dataset = dataset.shuffle(seed=shuffle_seed)
-
         self.dataset = dataset
-        self.batched_dataset = self.dataset.batch(
-            batch_size=batch_size,
-            drop_last_batch=drop_last,
-        )
+        self.batch_size = batch_size
+        self.shuffle_seed = shuffle_seed
+        self.drop_last = drop_last
+        if shuffle_seed is None:
+            self.batched_dataset = self.dataset.batch(batch_size=batch_size, drop_last_batch=drop_last)
+            self._num_batches = len(self.batched_dataset)
+        else:
+            n = len(dataset)
+            if drop_last and n < batch_size:
+                raise ValueError(f"batch_size {batch_size} is more than the dataset's {n} rows")
+            self._num_batches = n // batch_size if drop_last else -(-n // batch_size)
+            self._passes: dict[int, np.ndarray] = {}
+
+    def _pass(self, number: int) -> np.ndarray:
+        """Pass ``number``'s row order: dataset.shuffle(seed=shuffle_seed + 101 * number)'s permutation."""
+        if number not in self._passes:
+            if len(self._passes) >= 2:  # a batch spans at most two passes
+                self._passes.pop(min(self._passes))
+            seed = self.shuffle_seed + self.PASS_SEED_STRIDE * number
+            self._passes[number] = np.random.default_rng(seed).permutation(len(self.dataset))
+        return self._passes[number]
 
     def get_batch(self, batch_num: int) -> list[dict]:
-        batch_num = batch_num % len(self.batched_dataset)
-        batch = self.batched_dataset[batch_num]
-        # Convert dict of lists to list of dicts for training.
-        keys = list(batch.keys())
-        length = len(next(iter(batch.values()))) if keys else 0
-        return [{k: batch[k][i] for k in keys} for i in range(length)]
+        if self.shuffle_seed is None:
+            batch = self.batched_dataset[batch_num % self._num_batches]
+            # Convert dict of lists to list of dicts for training.
+            keys = list(batch.keys())
+            length = len(next(iter(batch.values()))) if keys else 0
+            return [{k: batch[k][i] for k in keys} for i in range(length)]
+        n = len(self.dataset)
+        if self.drop_last:
+            start = batch_num * self.batch_size
+            indices = [int(self._pass(i // n)[i % n]) for i in range(start, start + self.batch_size)]
+        else:
+            number, index = divmod(batch_num, self._num_batches)
+            indices = self._pass(number)[index * self.batch_size : (index + 1) * self.batch_size].tolist()
+        return [dict(row) for row in self.dataset.select(indices)]
 
     def __len__(self) -> int:
-        return len(self.batched_dataset)
+        return self._num_batches
 
 
 @dataclass
@@ -330,6 +369,7 @@ class PlatoonTinkerRLTrainer:
             self.config.train.renderer_name,
             context_window_length=self.config.train.context_window_length,
             renderer_kwargs=self.config.train.renderer_kwargs,
+            render_processes=self.config.train.render_processes,
         )
         self._stats_logger: StatsLogger | None = None
         self._train_tracker: StatsTracker | None = None

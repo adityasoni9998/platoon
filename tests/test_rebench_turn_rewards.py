@@ -279,7 +279,9 @@ def test_workspace_preparation_installs_hook_after_cleanup(monkeypatch):
 
     def install(ws, instance):
         assert ws is workspace
-        assert 'git reset --hard HEAD && git clean -fd' in commands[-1]
+        # The hook goes in once the testbed is clean; the terminal's testbed activation comes between.
+        cleanup = next(i for i, c in enumerate(commands) if 'git reset --hard HEAD && git clean -fd' in c)
+        assert commands[-1].startswith('cat >> ~/.bashrc') and cleanup < len(commands) - 1
         assert instance['base_commit'] == 'base' and instance['repo_path'] == '/testbed'
         return 'hook-config'
 
@@ -355,6 +357,44 @@ def test_immediate_regression_penalty_charges_drops_on_their_turn(monkeypatch):
     rewards = [reward for reward, _ in evaluate_scores(env, scores)]
     assert rewards == pytest.approx([.68, -.44, .44, -.41])
     assert sum(rewards) == pytest.approx(.30 * .2 + .70 * .3)
+
+
+# (raw localization F1, composite test score, binary) per turn: an edit, a fix outside the gold location,
+# an unrelated non-breaking edit, a break, and a revert of the break.
+RESOLVE_BREAK_REVERT = [(.5, .1, 0.), (.4, 1., 1.), (.3, 1., 1.), (.6, .2, 0.), (.3, 1., 1.)]
+
+
+def evaluate_snapshots(env, snapshots):
+    result = []
+    for i, (loc, test, binary) in enumerate(snapshots):
+        cid = str(i)
+        env._snapshot_scores[cid] = {'localization_reward': loc, 'composite_reward': test, 'binary_reward': binary}
+        env._completion_snapshots[cid] = cid
+        env._current_step = OpenHandsTrajectoryStep(misc={'action_misc': {'completion_id': cid}})
+        env._state.final = i == len(snapshots) - 1
+        result.append(asyncio.run(env.evaluate()))
+    return result
+
+
+def test_full_localization_when_resolved_is_taken_back_by_a_break(monkeypatch):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    env._full_localization_when_resolved = True
+    result = evaluate_snapshots(env, RESOLVE_BREAK_REVERT)
+    # The fix earns the full localization credit, the unrelated edit keeps it, the break takes 0.3 * (1 - .6)
+    # back with the test drop, and the revert returns exactly that.
+    assert [reward for reward, _ in result] == pytest.approx([.22, .78, 0., -.68, .68])
+    assert sum(reward for reward, _ in result) == pytest.approx(.30 * 1. + .70 * 1.)
+    assert [info['localization_credit'] for _, info in result] == pytest.approx([.5, 1., 1., .6, 1.])
+    assert [info['localization_reward'] for _, info in result] == pytest.approx([.5, .4, .3, .6, .3])  # the raw F1
+
+
+def test_full_localization_when_resolved_is_off_by_default(monkeypatch):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    result = evaluate_snapshots(env, RESOLVE_BREAK_REVERT)
+    assert [reward for reward, _ in result] == pytest.approx([.22, .60, -.03, -.47, .47])
+    assert sum(reward for reward, _ in result) == pytest.approx(.30 * .3 + .70 * 1.)
 
 
 def test_test_run_reward_is_added_on_its_turn(monkeypatch):

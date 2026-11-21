@@ -66,6 +66,9 @@ class TrainConfig:
     model_name: str  # HuggingFace model identifier
     renderer_name: str  # Renderer type for prompt formatting
     renderer_kwargs: dict = field(default_factory=dict)  # Optional renderer attribute overrides
+    # Worker processes that render (tokenize) the proxy's prompts, so tokenization does not hold the
+    # trainer's GIL. 0 renders on a thread in the trainer process, as before.
+    render_processes: int = 0
     context_window_length: int | None = None
     batch_size: int = 32
     # Sample B + K groups for a training batch of B groups (K * group_size extra rollouts).

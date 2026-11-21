@@ -60,7 +60,7 @@ class SWERebenchEnv(OpenHandsEnv):
         self, task, agent, workspace, *, use_binary_reward: bool = False,
         turn_rewards: bool = False, reward_artifact_dir: str | None = None,
         test_run_reward: float = 0.0, immediate_regression_penalty: bool = False,
-        file_editor_penalty: float = 0.05,
+        file_editor_penalty: float = 0.05, full_localization_when_resolved: bool = False,
         **kwargs,
     ):
         super().__init__(task=task, agent=agent, workspace=workspace, **kwargs)
@@ -73,6 +73,10 @@ class SWERebenchEnv(OpenHandsEnv):
         self._immediate_regression_penalty = immediate_regression_penalty
         # Turn rewards only: the size of the penalty for a turn with a file_editor error.
         self._file_editor_penalty = file_editor_penalty
+        # Turn rewards only: a patch that resolves the task gets localization credit 1, so a valid fix
+        # outside the gold locations is not penalised. The credit is still a function of the patch, so
+        # the per-turn deltas telescope as before and a later break takes it back.
+        self._full_localization_when_resolved = full_localization_when_resolved
         self._test_execution_semaphore = asyncio.Semaphore(8)
         self._snapshot_scores = {}
         self._completion_snapshots = {}
@@ -149,6 +153,8 @@ class SWERebenchEnv(OpenHandsEnv):
         patch_hash = self._completion_snapshots.get(completion, self._previous_patch_hash)
         scores = self._snapshot_scores[patch_hash]
         localization, test = scores["localization_reward"], scores["composite_reward"]
+        if self._full_localization_when_resolved and scores.get("binary_reward") == 1.0:
+            localization = 1.0
         final = is_finished(self._state)
         if self._immediate_regression_penalty:
             # Change since the previous turn, drops included: they sum to the final score.
@@ -182,7 +188,9 @@ class SWERebenchEnv(OpenHandsEnv):
             **self._test_run_details.get(completion, {}),
             "reward_mode": "turn", "patch_hash": patch_hash,
             "snapshot_unchanged": patch_hash == self._previous_patch_hash,
-            "localization_reward": localization, "composite_reward": test,
+            # localization_reward is the patch's F1 score; localization_credit is what the reward used.
+            "localization_reward": scores["localization_reward"], "localization_credit": localization,
+            "composite_reward": test,
             "localization_delta": dl, "test_execution_delta": dt,
             "final_settlement": final, "total_reward": reward,
         }
