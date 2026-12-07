@@ -1,0 +1,107 @@
+# Critic-free CISPO on the BINARY reward only (1 if the final patch resolves the task, else 0), on the 1698-task hard
+# subset: the binary-only control for the hard-subset PPO run (train_issue_resolution_ppo_qwen3_4b_instruct_b512_
+# p2pgate_hard1698_tinker.yaml, rcbwfl0x, dense turn rewards + critic). Launch with
+# SWEREBENCH_INSTANCE_IDS_FILE=hard_subset_q3le5_q35f2p05.txt (data/, 1698 tasks).
+# Changes from the hard-subset PPO run:
+#   - algorithm: grpo, no critic: each task's group of 8 rollouts is centred on the group mean reward.
+#   - batch_size: 64 tasks x group_size 8 = 512 rollouts per step (was 512 tasks x 1), about 26.5 steps per pass over
+#     the 1698 tasks; num_concurrent_rollout_workflow_workers 64 (each workflow runs its group's 8 rollouts).
+#   - Reward: use_binary_reward: true. No turn rewards (critic-free runs never enable them), so no localization or
+#     F2P credit, no P2P gate (p2p_gate_alpha 0; the env rejects it without turn rewards) and no immediate or
+#     tool-error penalties.
+#   - No critic warm-up: actor updates start at step 1. Checkpoint every 15 steps (the server keeps the last 3).
+# Unchanged: Qwen3-4B-Instruct-2507, CISPO (clip 0 / 5), lr 1e-6, max_staleness 1, 75 turns, 4096 output tokens in a
+# 65K context, default2.j2 prompt, full tools, temperature 1.0, 500-step budget (the 48 h walltime ends it first),
+# Apptainer workspaces; tests on the job's Apptainer test server (the YAML default here, a launch override before).
+# Expected (artifacts/behavior_audit/grpo_nonzero_adv.py, hard1698_pooled_variance.py, from the PPO run's and earlier
+# runs' rollouts): at the base model's ~0.7% resolve rate only about 5% of groups (3 of 64 per step) have a non-zero
+# advantage; 60% of these tasks were never solved in ~137 Qwen3-4B attempts each. Expect a slow start; the earlier
+# full-data binary-only run stayed at 0.3-0.7% on these tasks.
+train:
+  algorithm: grpo  # Group-relative advantages; no critic.
+  model_name: Qwen/Qwen3-4B-Instruct-2507
+  renderer_name: qwen3_instruct_exact
+  context_window_length: 65000
+  # Worker processes that tokenize the proxy's prompts, off the trainer's GIL.
+  render_processes: 16
+  batch_size: 64  # Tasks per step; x group_size 8 = 512 rollouts.
+  extra_rollout_groups: 0
+  rollout_tail_tolerance_pct: 0.0  # Wait for all 512 slots: stale results that fill tail slots ratchet the stale count up.
+  num_epochs: null  # Use the 500-step budget instead of an epoch limit.
+  max_training_steps: 500
+  num_minibatches: 1
+  num_microbatches: 1
+  max_staleness: 1
+  lora_rank: 0
+  loss_fn: cispo
+  loss_fn_config:
+    clip_low_threshold: 0.0
+    clip_high_threshold: 5.0
+  optimizer:
+    learning_rate: 1.0e-6
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-8
+    weight_decay: 0.017
+    grad_clip_norm: 1.0
+  workflow_config:
+    group_size: 8
+    leave_one_out_baseline: false
+    depth_level_weighting: false
+    filter_zero_variance_groups: false
+    rollout_config:
+      max_steps: 75
+      verbose: true
+      train: true
+      timeout: 1800
+      step_timeout: 600
+      extra:
+        worker_start_method: forkserver  # exec retains the fresh-interpreter launcher.
+        workspace:
+          type: apptainer
+          apptainer:
+            sif_dir: /groups/gai51740/aci19058gb/apptainer/sif
+            cache_dir: /groups/gai51740/aci19058gb/apptainer/cache/apptainer
+            scratch_dir: null  # Required CLI override: current allocation's node-local scratch.
+        max_input_tokens: 60904  # 65000 - 4096
+        user_prompt: default2.j2
+        minimal_tools: false
+        # Tests run on this job's Apptainer test-execution server (multi_node_rebench_4nodes_nocritic.pbs starts one
+        # per non-head node and lists their URLs in $JOBDIR/test_server_urls.txt; use one on an SGLang node). The URL
+        # changes per job: set it at launch, e.g.
+        #   --train.workflow_config.rollout_config.extra.test_execution_server_url http://10.0.82.8:18080
+        # Without it the env refuses to start ("apptainer requires test_execution_server_url").
+        test_execution_backend: apptainer
+        test_execution_server_url: null  # Required CLI override.
+        use_binary_reward: true  # Reward = 1 if the final patch resolves the task, else 0.
+      inference_params:
+        temperature: 1.0
+        max_completion_tokens: 4096
+  # Counts task workflows; each runs group_size rollouts (512 concurrent rollouts).
+  num_concurrent_rollout_workflow_workers: 64
+
+eval:
+  strategy: none
+
+checkpoint:
+  strategy: step
+  every: 15  # No critic warm-up: checkpoint 15k holds 15k actor updates.
+  load_checkpoint_path: null
+
+watchdog:
+  enabled: false
+
+log_path: /groups/gai51740/aci19058gb/miles_hyperion
+tinker_base_url: null  # Set --tinker_base_url at launch.
+
+stats:
+  experiment_name: issue-resolution-rebench-tinker
+  trial_name: null  # Set --stats.trial_name at launch.
+  wandb:
+    mode: online
+    project: issue_resolution-miles
+    entity: null
+    tags: [hard_subset_1698, issue_resolution, swe_rebench, tinker, cispo, no_critic, grpo_group8, b64_g8, binary_reward, sparse_orm, prompt_default2, ckpt_every15, render_processes16, full_tools, invalid_excluded]
+
+inference_tunnel:
+  backend: none

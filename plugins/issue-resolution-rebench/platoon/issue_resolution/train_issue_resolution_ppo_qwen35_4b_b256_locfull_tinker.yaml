@@ -1,0 +1,131 @@
+# Turn-level PPO on Qwen3.5-4B, comparable to the critic-free CISPO run qlaouxmu
+# (train_issue_resolution_cispo_binary_qwen35_tinker.yaml: Qwen3.5-4B, binary reward, 32 tasks x 8 rollouts).
+# Reward design and PPO hyperparameters from the locfull run q75ktw69
+# (train_issue_resolution_ppo_qwen3_4b_instruct_b512_notestbonus_fe001_tinker.yaml): CISPO actor with a fresh
+# turn-level critic (K=4, critic LR 5e-6), turn rewards 0.30 localization (credit 1 when resolved) + 0.70 testing with
+# immediate_regression_penalty, file_editor penalty 0.01, tool-JSON and agent-error penalties 0.05, no test-run
+# reward, immediate tool penalties, gamma=0.99, lambda=1, 15 critic warmup batches, a checkpoint every 15 batches.
+# As in qlaouxmu: Qwen3.5-4B with reasoning disabled (qwen3_5_disable_thinking_preserve_prefix), 75 turns, 4096
+# output tokens in a 65K context, 256 trajectories per batch (here 256 tasks x 1 rollout), max_staleness 3, the
+# legacy default.j2 prompt, the full tool set, GitHub blocked and git history after base_commit removed.
+# Differences from qlaouxmu besides the algorithm: the 508 invalid instances are excluded by the task loader (6034
+# tasks), tests run on the job's Apptainer test server, and a failed test evaluation keeps the last evaluated patch's
+# results (code default).
+# Requires a full-parameter Miles-Tinker server with --tinker-enable-critic and the VL critic value-head fix in miles
+# (value head on model.language_model), plus --freeze-vision-model --mtp-num-layers 0.
+train:
+  algorithm: ppo
+  model_name: Qwen/Qwen3.5-4B
+  renderer_name: qwen3_5_disable_thinking_preserve_prefix
+  context_window_length: 65000
+  # Worker processes that tokenize the proxy's prompts, off the trainer's GIL. The proxy also hands the tools to the
+  # main process's renderer (remember_tools), which Qwen3.5's parse_response needs for verbatim string arguments.
+  render_processes: 16
+  batch_size: 256
+  extra_rollout_groups: 0
+  rollout_tail_tolerance_pct: 0.0  # Wait for all 256 slots: stale results that fill tail slots ratchet the stale count up.
+  num_epochs: null  # Use the 500-step budget instead of an epoch limit.
+  max_training_steps: 500
+  num_minibatches: 1
+  num_microbatches: 1
+  max_staleness: 3  # As in the critic-free Qwen3.5 run (qlaouxmu).
+  lora_rank: 0
+  loss_fn: cispo
+  loss_fn_config:
+    clip_low_threshold: 0.0
+    clip_high_threshold: 5.0
+  optimizer:
+    learning_rate: 1.0e-6
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-8
+    weight_decay: 0.017
+    grad_clip_norm: 1.0
+  ppo:
+    value_granularity: turn
+    reward_mode: turn
+    advantage_normalization_granularity: turn
+    immediate_rewards: true  # pt3jjxi1 set this on the command line.
+    # Discount per turn: a reward 75 turns later counts 0.99^75 = 0.47 as much.
+    gamma: 0.99
+    gae_lambda: 1.0
+    advantage_normalization: batch
+    actor_epochs: 1
+    critic_epochs: 1
+    # 15 batches (3840 tasks, about 0.64 passes over the 6034 valid tasks) so actor updates line up with the 15-batch checkpoints.
+    critic_warmup_batches: 15
+    # K=4 gives 60 critic optimizer updates across those 15 warmup batches.
+    critic:
+      value_clip: 0.2
+      num_minibatches: 4
+      num_microbatches: 1
+      optimizer:
+        learning_rate: 5.0e-6
+        beta1: 0.9
+        beta2: 0.95
+        eps: 1.0e-8
+        weight_decay: 0.017
+        grad_clip_norm: 1.0
+  workflow_config:
+    group_size: 1
+    leave_one_out_baseline: false
+    depth_level_weighting: false
+    filter_zero_variance_groups: false
+    rollout_config:
+      max_steps: 75
+      verbose: true
+      train: true
+      timeout: 1800
+      step_timeout: 600
+      extra:
+        worker_start_method: forkserver  # exec retains the fresh-interpreter launcher.
+        workspace:
+          type: apptainer
+          apptainer:
+            sif_dir: /groups/gai51740/aci19058gb/apptainer/sif
+            cache_dir: /groups/gai51740/aci19058gb/apptainer/cache/apptainer
+            scratch_dir: null  # Required CLI override: current allocation's node-local scratch.
+            block_github: true  # Block GitHub hosts so the agent cannot fetch the upstream fix.
+          clean_git_history: true  # Drop origin refs and commits after base_commit from /testbed.
+        max_input_tokens: 60904  # 65000 - 4096
+        user_prompt: default.j2  # Legacy prompt, as in qlaouxmu.
+        test_run_reward: 0.0
+        file_editor_penalty: 0.01
+        full_localization_when_resolved: true
+        immediate_regression_penalty: true
+        use_binary_reward: false
+        minimal_tools: false  # Full tool set (terminal, file_editor, think, task_tracker, finish), as in qlaouxmu.
+        test_execution_backend: apptainer
+        test_execution_server_url: null  # Required CLI override: the job's test server URL ($JOBDIR/test_server_urls.txt).
+      inference_params:
+        temperature: 1.0
+        max_completion_tokens: 4096
+  num_concurrent_rollout_workflow_workers: 256
+
+eval:
+  strategy: none
+
+checkpoint:
+  strategy: step
+  # Counts trainer batches, including the 15 critic-only warmup batches: the first scheduled save (batch 15)
+  # holds the base actor and the warmed-up critic; checkpoint 15(k+1) holds 15k actor updates.
+  every: 15
+  load_checkpoint_path: null
+
+watchdog:
+  enabled: false
+
+log_path: /groups/gai51740/aci19058gb/miles_hyperion
+tinker_base_url: null  # Set --tinker_base_url at launch.
+
+stats:
+  experiment_name: issue-resolution-rebench-tinker
+  trial_name: null  # Set --stats.trial_name at launch.
+  wandb:
+    mode: online
+    project: issue_resolution-miles
+    entity: null
+    tags: [issue_resolution, swe_rebench, tinker, qwen35, cispo, critic, k4, turn_critic, turn_rewards, prompt_default, no_test_run_reward, fe_penalty_001, immediate_penalties, immediate_regression, gamma099, loc_full_when_resolved, critic_warmup15, ckpt_every15, render_processes16, stale3, b256g1, nogithub, clean_history, apptainer_tests, invalid_excluded]
+
+inference_tunnel:
+  backend: none

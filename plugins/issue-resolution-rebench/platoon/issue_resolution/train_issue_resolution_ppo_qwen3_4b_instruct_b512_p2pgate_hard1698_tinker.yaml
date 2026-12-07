@@ -1,0 +1,150 @@
+# The P2P gate run (train_issue_resolution_ppo_qwen3_4b_instruct_b512_p2pgate_tinker.yaml, cxp9ongu, alpha 0.5)
+# unchanged, trained only on a hard subset: launch with
+#   SWEREBENCH_INSTANCE_IDS_FILE=hard_subset_q3le5_q35f2p05.txt
+# (data/hard_subset_q3le5_q35f2p05.txt, 1698 instances; the task loader keeps only these, 159 of them in validation).
+# The subset (2026-11-27, from the training rollouts of 11 Qwen3-4B-Instruct PPO runs and 3 Qwen3.5-4B runs):
+#   - 772 instances Qwen3-4B never resolved in about 88 attempts and Qwen3.5 resolved at least once;
+#   - 926 more with at least 20 Qwen3-4B attempts after RL, at most 5% of them resolved, and Qwen3.5 either resolving
+#     one (522) or passing at least half the F2P tests in one (404).
+#   Over these rollouts: Qwen3-4B resolved 0.6% untrained and 0.8% after RL; Qwen3.5 resolved 37.8%.
+# The question: do the dense rewards (localization, F2P, P2P gate) carry learning to the binary outcome when it
+# almost never fires (about 4 resolved rollouts per 512 at the start)?
+#
+# The p2pflat03 run (train_issue_resolution_ppo_qwen3_4b_instruct_b512_p2pflat03_tinker.yaml, which is the locfull run
+# q75ktw69 plus a flat P2P penalty) with the P2P penalty replaced by a P2P gate, and the original tool set.
+#   - p2p_gate_alpha: 0.5 (tune at launch with --train.workflow_config.rollout_config.extra.p2p_gate_alpha <alpha>,
+#     0 < alpha <= 1). P2P failures leave the test score, which becomes 0.5 * binary + 0.5 * F2P pass fraction, and
+#     while any P2P test fails the patch keeps only 1 - alpha of its localization credit and test score. The gate
+#     is part of the score, so its changes are discounted like the other deltas (gamma 0.99): the edit that breaks
+#     the P2P tests gives back alpha of the credit earned so far, the repair returns it, earlier turns see both,
+#     and a broken patch never scores below the empty patch (the flat -0.3 did, which made not editing pay).
+#     Replaces p2p_flat_penalty (0 here; the two are alternatives).
+#   - minimal_tools: false. The agent keeps think and task_tracker (the minimal tool set ran into the context limit
+#     and left more patches empty).
+# Unchanged from p2pflat03: a failed test evaluation keeps the last evaluated patch's test results; 508 instances
+# excluded by the task loader (data/invalid_instance_ids.txt), 6034 tasks; test_execution_backend modal by default,
+# apptainer with the job's test server URL at launch. CISPO actor with a fresh turn-level critic, 15 critic warmup
+# batches, a checkpoint every 15 batches, turn rewards 0.30 localization (credit 1 when resolved) + 0.70 testing with
+# immediate_regression_penalty, file_editor penalty 0.01, tool-JSON and agent-error penalties 0.05, no test-run
+# reward, gamma=0.99, lambda=1, 75 turns, 4096 output tokens in a 65K context, default2.j2 prompt, B512 x 1 rollout,
+# render_processes 16.
+train:
+  algorithm: ppo
+  model_name: Qwen/Qwen3-4B-Instruct-2507
+  renderer_name: qwen3_instruct_exact
+  context_window_length: 65000
+  # Worker processes that tokenize the proxy's prompts, off the trainer's GIL.
+  render_processes: 16
+  batch_size: 512
+  extra_rollout_groups: 0
+  rollout_tail_tolerance_pct: 0.0  # Wait for all 512 slots: stale results that fill tail slots ratchet the stale count up.
+  num_epochs: null  # Use the 500-step budget instead of an epoch limit.
+  max_training_steps: 500
+  num_minibatches: 1
+  num_microbatches: 1
+  max_staleness: 1
+  lora_rank: 0
+  loss_fn: cispo
+  loss_fn_config:
+    clip_low_threshold: 0.0
+    clip_high_threshold: 5.0
+  optimizer:
+    learning_rate: 1.0e-6
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-8
+    weight_decay: 0.017
+    grad_clip_norm: 1.0
+  ppo:
+    value_granularity: turn
+    reward_mode: turn
+    advantage_normalization_granularity: turn
+    immediate_rewards: true  # pt3jjxi1 set this on the command line.
+    # Discount per turn: a reward 75 turns later counts 0.99^75 = 0.47 as much.
+    gamma: 0.99
+    gae_lambda: 1.0
+    advantage_normalization: batch
+    actor_epochs: 1
+    critic_epochs: 1
+    # 15 batches (about 4.5 passes over the 1698 tasks) so actor updates line up with the 15-batch checkpoints.
+    critic_warmup_batches: 15
+    # K=4 gives 60 critic optimizer updates across those 15 warmup batches.
+    critic:
+      value_clip: 0.2
+      num_minibatches: 4
+      num_microbatches: 1
+      optimizer:
+        learning_rate: 5.0e-6
+        beta1: 0.9
+        beta2: 0.95
+        eps: 1.0e-8
+        weight_decay: 0.017
+        grad_clip_norm: 1.0
+  workflow_config:
+    group_size: 1
+    leave_one_out_baseline: false
+    depth_level_weighting: false
+    filter_zero_variance_groups: false
+    rollout_config:
+      max_steps: 75
+      verbose: true
+      train: true
+      timeout: 1800
+      step_timeout: 600
+      extra:
+        worker_start_method: forkserver  # exec retains the fresh-interpreter launcher.
+        workspace:
+          type: apptainer
+          apptainer:
+            sif_dir: /groups/gai51740/aci19058gb/apptainer/sif
+            cache_dir: /groups/gai51740/aci19058gb/apptainer/cache/apptainer
+            scratch_dir: null  # Required CLI override: current allocation's node-local scratch.
+        max_input_tokens: 60904  # 65000 - 4096
+        user_prompt: default2.j2
+        test_run_reward: 0.0
+        file_editor_penalty: 0.01
+        full_localization_when_resolved: true
+        p2p_flat_penalty: 0.0  # The alternative to the gate; keep 0.
+        p2p_gate_alpha: 0.5
+        minimal_tools: false
+        # Where each patch's tests run: modal, or apptainer = this job's test-execution server
+        # (multi_node_rebench_4nodes.pbs starts one per non-head node and lists their URLs in
+        # $JOBDIR/test_server_urls.txt). For apptainer, set the URL at launch, e.g.
+        #   --train.workflow_config.rollout_config.extra.test_execution_backend apptainer
+        #   --train.workflow_config.rollout_config.extra.test_execution_server_url http://10.0.81.62:18080
+        test_execution_backend: modal
+        test_execution_server_url: null
+        immediate_regression_penalty: true
+        use_binary_reward: false
+      inference_params:
+        temperature: 1.0
+        max_completion_tokens: 4096
+  num_concurrent_rollout_workflow_workers: 512
+
+eval:
+  strategy: none
+
+checkpoint:
+  strategy: step
+  # Counts trainer batches, including the 15 critic-only warmup batches: the first scheduled save (batch 15)
+  # holds the base actor and the warmed-up critic; checkpoint 15(k+1) holds 15k actor updates.
+  every: 15
+  load_checkpoint_path: null
+
+watchdog:
+  enabled: false
+
+log_path: /groups/gai51740/aci19058gb/miles_hyperion
+tinker_base_url: null  # Set --tinker_base_url at launch.
+
+stats:
+  experiment_name: issue-resolution-rebench-tinker
+  trial_name: null  # Set --stats.trial_name at launch.
+  wandb:
+    mode: online
+    project: issue_resolution-miles
+    entity: null
+    tags: [hard_subset_1698, issue_resolution, swe_rebench, tinker, cispo, critic, k4, turn_critic, turn_rewards, prompt_default2, no_test_run_reward, fe_penalty_001, immediate_penalties, immediate_regression, gamma099, loc_full_when_resolved, critic_warmup15, ckpt_every15, render_processes16, p2p_gate, eval_carry_forward, full_tools, invalid_excluded]
+
+inference_tunnel:
+  backend: none

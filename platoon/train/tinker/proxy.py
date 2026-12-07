@@ -348,6 +348,10 @@ class TinkerLLM(CustomLLM):
         # (its logging object and clients) cannot be pickled.
         optional_params = cast(Dict[str, Any], kwargs.get("optional_params", {}))
         worker_params = {"tools": optional_params["tools"]} if "tools" in optional_params else {}
+        if optional_params.get("tools") and hasattr(self.renderer, "remember_tools"):
+            # Renderers that parse with the tools' schemas (Qwen3.5) learn them while building the prompt, which
+            # happens in a worker here; parse_response runs in this process.
+            self.renderer.remember_tools(self._convert_openai_tools(optional_params["tools"]))
         pool = self._get_render_pool()
         try:
             return await asyncio.get_running_loop().run_in_executor(

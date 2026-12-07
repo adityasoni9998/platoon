@@ -40,10 +40,14 @@ class Qwen35DisableThinkingRenderer(Qwen3_5DisableThinkingRenderer):
         # tool name -> parameter name -> JSON schema, from the tools declared in the prompt.
         self._param_schemas: dict[str, dict[str, dict]] = {}
 
-    def create_conversation_prefix_with_tools(self, tools: list[ToolSpec], system_prompt: str = "") -> list[Message]:
-        # parse_response() does not receive the tools, so remember their parameter schemas here.
+    def remember_tools(self, tools: list[ToolSpec]) -> None:
+        # parse_response() does not receive the tools, so remember their parameter schemas. The proxy also calls this
+        # in its own process when prompts are built in render worker processes.
         for tool in tools:
             self._param_schemas[tool["name"]] = (tool.get("parameters") or {}).get("properties") or {}
+
+    def create_conversation_prefix_with_tools(self, tools: list[ToolSpec], system_prompt: str = "") -> list[Message]:
+        self.remember_tools(tools)
         # Match the HF template: the system message is |trim'd, and each tool is the OpenAI
         # {"type": "function", "function": ...} envelope serialized by tojson (non-ASCII kept).
         prefix = super().create_conversation_prefix_with_tools(tools, system_prompt.strip())

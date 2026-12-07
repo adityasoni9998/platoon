@@ -148,6 +148,7 @@ def test_timeout_evaluation_diagnostics_are_json_serializable(monkeypatch, tmp_p
     assert reward == saved['composite_reward'] == 0.0
     assert saved['evaluation_logs']['timed_out'] is True
     assert saved['evaluation_logs']['log_dir'] == str(tmp_path)
+    assert saved['evaluation_error'] is False  # a test timeout is the patch's own result
 
 
 class LocalWorkspace:
@@ -217,12 +218,13 @@ def test_captured_sources_match_existing_localization_processor(
     snapshot = read_snapshots(out)[0]
     gold = [{'file': 'code.py', 'changes': {'edited_entities': ['code.f']}}]
 
-    async def test_reward(*args):
+    async def test_reward(*args, **backend):
         return 0.7, {}
 
     monkeypatch.setattr(env_module, 'compute_test_execution_reward', test_reward)
     env = SimpleNamespace(_task=SimpleNamespace(misc={'file_changes': gold}),
-                          _test_execution_semaphore=asyncio.Semaphore(4))
+                          _test_execution_semaphore=asyncio.Semaphore(4),
+                          _test_execution={'backend': 'modal', 'server_url': None})
     actual = asyncio.run(env_module.SWERebenchEnv._score_snapshot(env, snapshot))
     expected = compute_localization_reward(snapshot['patch'], {
         'repo_path': str(repo), 'base_commit': base, 'file_changes': gold,
@@ -244,7 +246,7 @@ def test_snapshot_test_execution_concurrency(monkeypatch):
     )
     active = peak = 0
 
-    async def test_reward(patch, instance):
+    async def test_reward(patch, instance, **backend):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
@@ -397,6 +399,217 @@ def test_full_localization_when_resolved_is_off_by_default(monkeypatch):
     assert sum(reward for reward, _ in result) == pytest.approx(.30 * .3 + .70 * 1.)
 
 
+def evaluate_tests(env, snapshots):
+    """snapshots: (raw localization F1, binary, F2P pass fraction, P2P fail fraction, evaluation error) per turn."""
+    result = []
+    for i, (loc, binary, f2p, p2p, error) in enumerate(snapshots):
+        cid = str(i)
+        env._snapshot_scores[cid] = {
+            'localization_reward': loc, 'binary_reward': binary, 'f2p_pass_fraction': f2p,
+            'p2p_fail_fraction': p2p, 'composite_reward': .5 * binary + .5 * f2p - .1 * p2p,
+            'evaluation_error': error}
+        env._completion_snapshots[cid] = cid
+        env._current_step = OpenHandsTrajectoryStep(misc={'action_misc': {'completion_id': cid}})
+        env._state.final = i == len(snapshots) - 1
+        result.append(asyncio.run(env.evaluate()))
+    return result
+
+
+# A localized clean edit, an edit that breaks P2P, one that breaks more P2P tests, and a repair that resolves.
+BREAK_WORSEN_REPAIR = [(.5, 0., 0., 0., False), (1., 0., .5, .2, False), (1., 0., .5, .6, False),
+                       (1., 1., 1., 0., False)]
+
+
+def test_p2p_flat_penalty_lands_on_the_breaking_and_repairing_edits(monkeypatch):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    env._p2p_flat_penalty = .3
+    result = evaluate_tests(env, BREAK_WORSEN_REPAIR)
+    # The break keeps its localization (+.15) and F2P (+.175) gains and pays -.3; breaking more tests costs
+    # nothing more; the repair earns the .3 back with the resolution.
+    assert [reward for reward, _ in result] == pytest.approx([.15, .025, 0., .825])
+    assert [info['immediate_reward'] for _, info in result] == pytest.approx([0., -.3, 0., .3])
+    assert [info['p2p_state'] for _, info in result] == pytest.approx([0., -.3, -.3, 0.])
+    # The test score leaves P2P out; the trajectory still sums to its final score.
+    assert [info['composite_reward'] for _, info in result] == pytest.approx([0., .25, .25, 1.])
+    assert sum(reward for reward, _ in result) == pytest.approx(.30 * 1. + .70 * 1.)
+
+
+def test_p2p_flat_penalty_is_off_by_default(monkeypatch):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    result = evaluate_tests(env, BREAK_WORSEN_REPAIR)
+    # The composite test score keeps its -0.1 * P2P fail fraction, and no P2P penalty is immediate.
+    assert [reward for reward, _ in result] == pytest.approx([.15, .311, -.028, .567])
+    assert sum(reward for reward, _ in result) == pytest.approx(.30 * 1. + .70 * 1.)
+    assert all('p2p_penalty' not in info and info['immediate_reward'] == 0 for _, info in result)
+
+
+# A break, a failed evaluation, the same results again, and a final patch whose evaluation failed.
+BREAK_THEN_FAILED_EVALUATIONS = [(.5, 0., .5, .4, False), (.5, 0., 0., 0., True), (.5, 0., .5, .4, False),
+                                 (.5, 0., 0., 0., True)]
+
+
+@pytest.mark.parametrize('flat', [.3, 0.])
+def test_failed_evaluations_keep_the_last_evaluated_scores(monkeypatch, flat):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    env._p2p_flat_penalty = flat
+    result = evaluate_tests(env, BREAK_THEN_FAILED_EVALUATIONS)
+    # A failed evaluation, the final one included, scores as the last evaluated patch: no fake drop, and with
+    # the flat P2P penalty no fake repair.
+    first = .30 * .5 + (.70 * .25 - .3 if flat else .70 * (.25 - .04))
+    assert [reward for reward, _ in result] == pytest.approx([first, 0., 0., 0.])
+    assert [info['evaluation_carried_forward'] for _, info in result] == [False, True, False, True]
+    assert [info['p2p_fail_fraction'] for _, info in result] == pytest.approx([.4] * 4)
+    assert all(info['immediate_reward'] == 0 for _, info in result[1:])
+
+
+def test_a_failed_first_evaluation_keeps_the_empty_patch_scores(monkeypatch):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    env._p2p_flat_penalty = .3
+    [(reward, info)] = evaluate_tests(env, [(.4, 1., 1., .5, True)])
+    # Localization comes from the patch itself; the tests keep the empty patch's zeros.
+    assert reward == pytest.approx(.30 * .4)
+    assert info['evaluation_carried_forward'] and info['binary_reward'] == 0 and info['p2p_state'] == 0
+
+
+def test_an_unchanged_final_patch_does_not_count_its_failed_evaluation_twice(monkeypatch):
+    from platoon.issue_resolution.reward_breakdown import reward_breakdown
+
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    env._p2p_flat_penalty = .3
+    env._snapshot_scores['bad'] = {'localization_reward': .4, 'binary_reward': 0., 'f2p_pass_fraction': 0.,
+                                   'p2p_fail_fraction': 0., 'composite_reward': 0., 'evaluation_error': True}
+    env._completion_snapshots['edit'] = 'bad'
+    steps = []
+    # A failed edit, a turn that leaves the patch alone, and a finish that leaves it alone too.
+    for i, cid in enumerate(['edit', 'read', 'finish']):
+        env._current_step = OpenHandsTrajectoryStep(misc={'action_misc': {'completion_id': cid}})
+        env._state.final = i == 2
+        reward, info = asyncio.run(env.evaluate())
+        steps.append({'misc': {'reward_misc': info}, 'reward': reward})
+    _, metrics = reward_breakdown({'reward': 0.0, 'steps': steps})
+    assert metrics['reward/evaluation_error_turns'] == 1.0
+
+
+def test_p2p_flat_penalty_needs_turn_rewards_with_immediate_regression(tmp_path):
+    with pytest.raises(ValueError, match='requires turn rewards'):
+        env_module.SWERebenchEnv(task=Task(id='task'), agent=None, workspace='/tmp', p2p_flat_penalty=.3)
+    with pytest.raises(ValueError, match='requires immediate_regression_penalty'):
+        env_module.SWERebenchEnv(task=Task(id='task'), agent=None, workspace='/tmp', turn_rewards=True,
+                                 wait_for_completion=True, reward_artifact_dir=str(tmp_path), p2p_flat_penalty=.3)
+
+
+def gate_env(monkeypatch, alpha):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    env._p2p_gate_alpha = alpha
+    return env
+
+
+def test_p2p_gate_scales_the_credit_while_p2p_tests_fail(monkeypatch):
+    result = evaluate_tests(gate_env(monkeypatch, .5), BREAK_WORSEN_REPAIR)
+    # The break earns its localization and F2P gains at half value (score .5 * (.3 * 1 + .7 * .25)), breaking more
+    # tests costs nothing more, and the repair that resolves restores the full credit. Nothing is immediate.
+    assert [reward for reward, _ in result] == pytest.approx([.15, .0875, 0., .7625])
+    assert all(info['immediate_reward'] == 0 and 'p2p_penalty' not in info for _, info in result)
+    assert [info['p2p_gate'] for _, info in result] == pytest.approx([1., .5, .5, 1.])
+    assert [info['p2p_break'] for _, info in result] == [False, True, False, False]
+    # The credit the reward used is gated; the raw F1 and the test results are not.
+    assert [info['localization_credit'] for _, info in result] == pytest.approx([.5, .5, .5, 1.])
+    assert [info['composite_reward'] for _, info in result] == pytest.approx([0., .125, .125, 1.])
+    assert [info['p2p_fail_fraction'] for _, info in result] == pytest.approx([0., .2, .6, 0.])
+    assert sum(reward for reward, _ in result) == pytest.approx(.30 * 1. + .70 * 1.)
+
+
+def test_p2p_gate_one_makes_a_broken_patch_worth_the_empty_patch(monkeypatch):
+    result = evaluate_tests(gate_env(monkeypatch, 1.), BREAK_WORSEN_REPAIR)
+    # The break gives back everything earned so far; the repair earns the whole final score.
+    assert [reward for reward, _ in result] == pytest.approx([.15, -.15, 0., 1.])
+    # Ending broken scores exactly 0 (the empty patch), never less.
+    ended_broken = evaluate_tests(gate_env(monkeypatch, 1.), BREAK_WORSEN_REPAIR[:2])
+    assert sum(reward for reward, _ in ended_broken) == pytest.approx(0.)
+
+
+@pytest.mark.parametrize('alpha', [.25, .5, .75, 1.])
+def test_p2p_gate_never_scores_a_broken_patch_below_zero(monkeypatch, alpha):
+    # A patch that ends broken keeps 1 - alpha of its score: never below the empty patch's 0.
+    result = evaluate_tests(gate_env(monkeypatch, alpha), BREAK_WORSEN_REPAIR[:3])
+    total = sum(reward for reward, _ in result)
+    assert total == pytest.approx((1 - alpha) * (.30 * 1. + .70 * .25)) and total >= 0
+
+
+def test_p2p_gate_follows_the_carried_forward_results(monkeypatch):
+    result = evaluate_tests(gate_env(monkeypatch, .5), BREAK_THEN_FAILED_EVALUATIONS)
+    # Failed evaluations keep the broken results, so they keep the gate: no fake repair, no second break.
+    assert [reward for reward, _ in result] == pytest.approx([.5 * (.30 * .5 + .70 * .25), 0., 0., 0.])
+    assert [info['p2p_gate'] for _, info in result] == pytest.approx([.5] * 4)
+    assert [info['p2p_break'] for _, info in result] == [True, False, False, False]
+
+
+def test_p2p_gate_is_off_by_default(monkeypatch):
+    env = turn_env(monkeypatch)
+    env._immediate_regression_penalty = True
+    result = evaluate_tests(env, BREAK_WORSEN_REPAIR)
+    assert [info['p2p_gate'] for _, info in result] == pytest.approx([1.] * 4)
+    assert not any(info['p2p_break'] for _, info in result)
+
+
+def test_p2p_gate_settings_are_checked(tmp_path):
+    turn = dict(turn_rewards=True, wait_for_completion=True, reward_artifact_dir=str(tmp_path))
+    make = lambda **kw: env_module.SWERebenchEnv(task=Task(id='task'), agent=None, workspace='/tmp', **kw)  # noqa: E731
+    with pytest.raises(ValueError, match='between 0 and 1'):
+        make(p2p_gate_alpha=1.5)
+    with pytest.raises(ValueError, match='alternatives'):
+        make(p2p_gate_alpha=.5, p2p_flat_penalty=.3)
+    with pytest.raises(ValueError, match='p2p_gate_alpha requires turn rewards'):
+        make(p2p_gate_alpha=.5)
+    with pytest.raises(ValueError, match='p2p_gate_alpha requires immediate_regression_penalty'):
+        make(p2p_gate_alpha=.5, **turn)
+    assert make(p2p_gate_alpha=.5, immediate_regression_penalty=True, **turn)._p2p_gate_alpha == .5
+
+
+def test_reward_breakdown_counts_gate_breaks(monkeypatch):
+    from platoon.issue_resolution.reward_breakdown import reward_breakdown
+
+    result = evaluate_tests(gate_env(monkeypatch, .5), BREAK_WORSEN_REPAIR)
+    steps = [{'misc': {'reward_misc': info}, 'reward': reward} for reward, info in result]
+    _, metrics = reward_breakdown({'reward': 0.0, 'steps': steps})
+    assert metrics['reward/p2p_break_turns'] == 1.0
+    # Older rollouts without the flag still count a negative flat penalty.
+    _, metrics = reward_breakdown({'reward': 0.0, 'steps': [{'misc': {'reward_misc': {'p2p_penalty': -.3}}}]})
+    assert metrics['reward/p2p_break_turns'] == 1.0
+
+
+def test_errored_evaluation_is_flagged(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from dataclasses import make_dataclass
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from platoon.issue_resolution.test_execution_reward import test_execution_reward as evaluator
+
+    result = make_dataclass('ErroredResult', [
+        ('resolved', bool), ('report', dict), ('log_dir', Path), ('timed_out', bool), ('errored', bool),
+    ])(False, {}, tmp_path, False, True)
+    remote = SimpleNamespace(aio=AsyncMock(return_value=result))
+    monkeypatch.setattr(evaluator.modal.Function, 'from_name', lambda *args: SimpleNamespace(remote=remote))
+    monkeypatch.setattr(evaluator.modal, 'enable_output', nullcontext)
+    monkeypatch.setattr(evaluator, 'named_agent_server_image_for_instance', lambda instance: 'image')
+    _, info = asyncio.run(evaluator.compute_test_execution_reward('patch', {'instance_id': 'task'}))
+    assert info['evaluation_error'] is True and info['p2p_fail_fraction'] == 0.0
+    # An exception while evaluating is an evaluation error too.
+    remote.aio = AsyncMock(side_effect=RuntimeError('modal down'))
+    _, info = asyncio.run(evaluator.compute_test_execution_reward('patch', {'instance_id': 'task'}))
+    assert info['evaluation_error'] is True
+    # The empty patch is not evaluated, and is no error.
+    _, info = asyncio.run(evaluator.compute_test_execution_reward('', {'instance_id': 'task'}))
+    assert info.get('evaluation_error', False) is False
+
+
 def test_test_run_reward_is_added_on_its_turn(monkeypatch):
     env = turn_env(monkeypatch)
     env._test_run_rewards = {'1': .05}
@@ -434,6 +647,7 @@ def test_reward_breakdown_reads_the_env_turn_info(monkeypatch):
         'reward/final/file_f1': .9, 'reward/final/module_f1': .4, 'reward/final/function_f1': .2,
         'reward/file_editor_clean_turn_frac': 1.0, 'reward/agent_error_clean_turn_frac': 1.0, 'reward/tool_json_clean': 1.0,
         'reward/test_run_reward': 0.0, 'reward/meaningful_test_turns': 0.0,
+        'reward/p2p_break_turns': 0.0, 'reward/evaluation_error_turns': 0.0,
     })
 
 

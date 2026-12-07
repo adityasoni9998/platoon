@@ -1,8 +1,11 @@
+import asyncio
+import json
 import logging
 import sys
 import uuid
 from pathlib import Path
 
+import httpx
 import modal
 from swebench.harness.constants import KEY_INSTANCE_ID, KEY_MODEL, KEY_PREDICTION
 
@@ -37,9 +40,47 @@ def count_items(value: object) -> int:
     return 0
 
 
-# Test execution reward: run evaluation of this patch on Modal
-async def compute_test_execution_reward(model_patch: str, instance: dict):
-    # Empty model patch is guaranteed to fail, so skip evaluation on Modal.
+TEST_EXECUTION_BACKENDS = ("modal", "apptainer")
+# Test command timeout (seconds), for either backend.
+TEST_TIMEOUT_S = 5 * 60
+# The Apptainer test server answers once the evaluation has run, after waiting for a free slot.
+TEST_SERVER_HTTP_TIMEOUT = httpx.Timeout(3600.0, connect=30.0)
+TEST_SERVER_ATTEMPTS = 3
+
+
+async def evaluate_on_test_server(url: str, prediction: dict, instance: dict, run_id: str) -> dict:
+    """Run one evaluation on the job's Apptainer test server (apptainer_test_server.py) and return
+    its ``asdict(TestOutput)``. Connection failures and 5xx answers are retried; a final failure
+    raises."""
+    # Dataset rows can hold values JSON does not know (dates); the server reads them as strings.
+    payload = {"instance": json.loads(json.dumps(instance, default=str)), "prediction": prediction,
+               "run_id": run_id, "timeout": TEST_TIMEOUT_S}
+    # trust_env=False: the cluster's HTTP proxy settings must not apply to the job's own nodes.
+    async with httpx.AsyncClient(timeout=TEST_SERVER_HTTP_TIMEOUT, trust_env=False) as client:
+        for attempt in range(TEST_SERVER_ATTEMPTS):
+            try:
+                response = await client.post(f"{url.rstrip('/')}/run", json=payload)
+                response.raise_for_status()
+                return response.json()
+            except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                retriable = (isinstance(error, httpx.TransportError)
+                             or error.response.status_code >= 500)
+                if not retriable or attempt == TEST_SERVER_ATTEMPTS - 1:
+                    raise
+                await asyncio.sleep(5 * 2**attempt)
+    raise AssertionError("unreachable")
+
+
+# Test execution reward: run the patch's tests on Modal, or on the job's Apptainer test server.
+async def compute_test_execution_reward(
+    model_patch: str, instance: dict, *, backend: str = "modal", server_url: str | None = None,
+):
+    if backend not in TEST_EXECUTION_BACKENDS:
+        raise ValueError(
+            f"test execution backend must be one of {TEST_EXECUTION_BACKENDS}, got {backend!r}")
+    if backend == "apptainer" and not server_url:
+        raise ValueError("the apptainer test execution backend needs a test server URL")
+    # Empty model patch is guaranteed to fail, so skip evaluation.
     binary_reward = 0.0
     tests_status = None
     f2p_pass_fraction = 0.0
@@ -54,45 +95,57 @@ async def compute_test_execution_reward(model_patch: str, instance: dict):
             "composite_reward": composite_reward,
         }
 
-    # Run tests on Modal.
+    # Run the tests. evaluation_error marks a result that says nothing about the patch's tests:
+    # the patch did not apply in the evaluation container, or the evaluation itself failed. A test
+    # timeout is not an error here; it counts as the patch's own result.
+    evaluation_error = False
     try:
         run_id = f"rl-{uuid.uuid4().hex}"
-        with modal.enable_output():
-            modal_fn = modal.Function.from_name(
-                "swerebenchv1-evaluation", "run_instance_modal"
-            )
-            res = await modal_fn.remote.aio(
-                prediction={
-                    KEY_INSTANCE_ID: instance[KEY_INSTANCE_ID],
-                    KEY_PREDICTION: model_patch,
-                    KEY_MODEL: "test_model",
-                },
-                instance=instance,
-                run_id=run_id,
-                f2p_only=False,
-                is_gold=False,
-                timeout=5 * 60,
-                verbose=False,
-                named_server_image=named_agent_server_image_for_instance(instance),
-            )
-        res.log_dir = str(res.log_dir)
-        info = {"model_patch": model_patch, "evaluation_logs": asdict(res)}
+        prediction = {
+            KEY_INSTANCE_ID: instance[KEY_INSTANCE_ID],
+            KEY_PREDICTION: model_patch,
+            KEY_MODEL: "test_model",
+        }
+        if backend == "apptainer":
+            # The same TestOutput fields as Modal's, from the same harness grading.
+            result = await evaluate_on_test_server(server_url, prediction, instance, run_id)
+        else:
+            with modal.enable_output():
+                modal_fn = modal.Function.from_name(
+                    "swerebenchv1-evaluation", "run_instance_modal"
+                )
+                res = await modal_fn.remote.aio(
+                    prediction=prediction,
+                    instance=instance,
+                    run_id=run_id,
+                    f2p_only=False,
+                    is_gold=False,
+                    timeout=TEST_TIMEOUT_S,
+                    verbose=False,
+                    named_server_image=named_agent_server_image_for_instance(instance),
+                )
+            res.log_dir = str(res.log_dir)
+            result = asdict(res)
+        info = {"model_patch": model_patch, "evaluation_logs": result}
+        evaluation_error = bool(result.get("errored", False))
         try:
-            binary_reward = 1.0 if res.resolved else 0.0
-            tests_status = extract_tests_status(res.report)
-            info = {"model_patch": model_patch, "evaluation_logs": asdict(res)}
+            binary_reward = 1.0 if result.get("resolved") else 0.0
+            tests_status = extract_tests_status(result.get("report"))
         except Exception as e:
             binary_reward = 0.0
+            evaluation_error = True
             info = {"model_patch": model_patch, "evaluation_logs": str(e)}
     except Exception as e:
         binary_reward = 0.0
+        evaluation_error = True
         info = {"model_patch": model_patch, "evaluation_logs": str(e)}
     except:
         binary_reward = 0.0
+        evaluation_error = True
         info = {
             "model_patch": model_patch,
             "evaluation_logs": (
-                "Failed to evaluate patch on Modal due to an unknown error."
+                "Failed to evaluate the patch due to an unknown error."
             ),
         }
 
@@ -115,5 +168,6 @@ async def compute_test_execution_reward(model_patch: str, instance: dict):
         "f2p_pass_fraction": f2p_pass_fraction,
         "p2p_fail_fraction": p2p_fail_fraction,
         "composite_reward": composite_reward,
+        "evaluation_error": evaluation_error,
     })
     return composite_reward, info

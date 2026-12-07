@@ -203,7 +203,7 @@ def test_turn_rewards_are_scored_after_generation_and_consumed_by_completion(sce
     started = set()
     ready = asyncio.Event()
 
-    async def test_reward(patch, instance):
+    async def test_reward(patch, instance, **backend):
         assert s.server.status == 'finished'
         assert patch  # The initial baseline must not execute tests.
         started.add(patch)

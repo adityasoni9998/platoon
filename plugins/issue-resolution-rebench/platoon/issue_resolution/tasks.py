@@ -5,6 +5,7 @@ import json
 import os
 import threading
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Dict, Optional
 
 import numpy as np
@@ -22,6 +23,37 @@ USER_PROMPT_FILENAME = "default.j2"
 NUM_RETRIES_SANDBOX_START = 3
 MAX_DOCKER_CUSTOM_TAG_LENGTH = 64
 MAX_MODAL_IMAGE_NAME_LENGTH = 64
+
+# Instances whose environment gives no clean signal (environment validation of 2026-11-16,
+# ~/env_analysis): listed tests missing from the log, P2P tests broken with both the empty and the
+# gold patch, no tests parsed, F2P already passing before the fix, the gold patch not fixing F2P,
+# flaky or hanging tests; plus (the file's last 38 lines) valid instances whose tests took over
+# 300 s there, training's test timeout. They are left out of training and validation;
+# SWEREBENCH_KEEP_INVALID=1 keeps them.
+INVALID_INSTANCES_FILE = Path(__file__).resolve().parent / "data" / "invalid_instance_ids.txt"
+
+
+def invalid_instance_ids() -> set[str]:
+    if os.environ.get("SWEREBENCH_KEEP_INVALID") == "1":
+        return set()
+    lines = INVALID_INSTANCES_FILE.read_text().splitlines()
+    return {line.strip() for line in lines if line.strip()}
+
+
+# SWEREBENCH_INSTANCE_IDS_FILE=<file> keeps only the listed instances (one ID per line), e.g. a hard subset. A
+# relative path is looked up in data/. Unset or empty keeps every instance.
+def selected_instance_ids() -> Optional[set[str]]:
+    name = os.environ.get("SWEREBENCH_INSTANCE_IDS_FILE", "").strip()
+    if not name:
+        return None
+    path = Path(name)
+    if not path.is_absolute():
+        path = INVALID_INSTANCES_FILE.parent / path
+    ids = {line.strip() for line in path.read_text().splitlines() if line.strip()}
+    if not ids:
+        raise RuntimeError(f"SWEREBENCH_INSTANCE_IDS_FILE {path} lists no instances")
+    return ids
+
 
 data_loaded: bool = False
 train_data_map: Optional[Dict[str, Task]] = {}
@@ -122,10 +154,21 @@ def load_data() -> tuple[dict[str, Task], dict[str, Task]]:
         loaded_validation: dict[str, Task] = {}
 
         max_instances = int(os.environ.get("SWEREBENCH_MAX_INSTANCES", "0"))
+        # Skipped inside the loop, after the validation draw, so the other rows keep their split.
+        invalid = invalid_instance_ids()
+        selected = selected_instance_ids()
+        excluded = 0
+        unselected = 0
         for row_index, source_row in enumerate(dataset):
             instance = dict(source_row)
             instance_id = instance.get("instance_id")
             if not isinstance(instance_id, str) or not instance_id:
+                continue
+            if instance_id in invalid:
+                excluded += 1
+                continue
+            if selected is not None and instance_id not in selected:
+                unselected += 1
                 continue
             problem_statement = instance.get("problem_statement")
             if not isinstance(problem_statement, str) or not problem_statement.strip():
@@ -149,9 +192,17 @@ def load_data() -> tuple[dict[str, Task], dict[str, Task]]:
         data_loaded = True
         print(
             f"Loaded {len(train_data_map)} training instances and "
-            f"{len(val_data_map)} validation instances.",
+            f"{len(val_data_map)} validation instances "
+            f"({excluded} invalid instances excluded"
+            + (f", {unselected} not in SWEREBENCH_INSTANCE_IDS_FILE" if selected is not None else "")
+            + ").",
             flush=True,
         )
+        if selected is not None:
+            missing = selected - set(train_data_map)
+            if missing:
+                print(f"{len(missing)} listed instances are not in the dataset or are invalid: "
+                      f"{sorted(missing)[:10]}", flush=True)
         return train_data_map, val_data_map
 
 

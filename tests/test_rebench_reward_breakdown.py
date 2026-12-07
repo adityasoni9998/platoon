@@ -20,7 +20,8 @@ PENALTIES = dict(tool_json_penalty=0.0, agent_error_penalty=0.0, file_editor_pen
 KEYS = {f"reward/final/{name}" for name in ("localization_reward", "test_reward", "binary_reward", "f2p_pass_rate",
                                             "p2p_pass_rate", "file_f1", "module_f1", "function_f1")} | {
     "reward/file_editor_clean_turn_frac", "reward/agent_error_clean_turn_frac", "reward/tool_json_clean",
-    "reward/test_run_reward", "reward/meaningful_test_turns"}
+    "reward/test_run_reward", "reward/meaningful_test_turns", "reward/p2p_break_turns",
+    "reward/evaluation_error_turns"}
 DEFAULTS = {key: 0.0 for key in KEYS} | {
     "reward/final/p2p_pass_rate": 1.0, "reward/file_editor_clean_turn_frac": 1.0,
     "reward/agent_error_clean_turn_frac": 1.0, "reward/tool_json_clean": 1.0}
@@ -58,6 +59,8 @@ def test_final_rewards_come_from_the_last_turn_and_tool_formatting_is_unweighted
         "reward/tool_json_clean": 0.0,
         "reward/test_run_reward": 0.0,
         "reward/meaningful_test_turns": 0.0,
+        "reward/p2p_break_turns": 0.0,
+        "reward/evaluation_error_turns": 0.0,
     })
 
 

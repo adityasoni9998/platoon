@@ -11,6 +11,11 @@ Reads the reward info each turn stores in ``step.misc["reward_misc"]``:
   no per-turn penalties: the same keys take the final info's whole-conversation checks instead;
 - test runs (turn rewards only, 0 otherwise): the rollout's total test-run reward, and the number of
   turns that ran a meaningful test, counted even when that reward is disabled.
+- P2P and evaluation health (turn rewards only, 0 otherwise): the number of turns whose edit broke
+  the P2P tests (with p2p_flat_penalty or p2p_gate_alpha; older rollouts without the p2p_break
+  flag count a negative p2p_penalty), and the number of edits whose patch evaluation failed
+  (evaluation_error on a turn that changed the patch; the final turn repeats its patch's scores,
+  so an unchanged final patch is not counted again).
 
 Every trajectory reports every key: the workflow pairs root_* metrics with a mask shared by all groups,
 so a key missing from one group would misalign the others.
@@ -62,5 +67,12 @@ def reward_breakdown(trajectory: dict) -> tuple[float, dict[str, float]]:
         "reward/test_run_reward": sum(float(info.get("test_run_reward", 0.0)) for info in infos),
         "reward/meaningful_test_turns": float(
             sum(bool(info.get("meaningful_test_run")) for info in infos)),
+        "reward/p2p_break_turns": float(sum(
+            bool(info["p2p_break"]) if "p2p_break" in info
+            else float(info.get("p2p_penalty", 0.0)) < 0
+            for info in infos)),
+        "reward/evaluation_error_turns": float(sum(
+            bool(info.get("evaluation_error")) and not info.get("snapshot_unchanged")
+            for info in infos)),
     }
     return trajectory["reward"], metrics

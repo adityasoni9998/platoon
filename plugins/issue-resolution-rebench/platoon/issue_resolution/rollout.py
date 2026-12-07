@@ -198,12 +198,21 @@ def prepare_llm(config: RolloutConfig) -> LLM:
     )
 
 
-def prepare_agent(llm: LLM) -> Agent:
+def prepare_agent(llm: LLM, minimal_tools: bool = False) -> Agent:
+    """The agent. minimal_tools keeps terminal, file_editor and finish (no think, task_tracker)."""
+    tools = get_default_tools(enable_browser=False)
+    extra = {}
+    if minimal_tools:
+        from openhands.tools.task_tracker import TaskTrackerTool
+
+        tools = [tool for tool in tools if tool.name != TaskTrackerTool.name]
+        extra["include_default_tools"] = ["FinishTool"]
     return Agent(
         llm=llm,
-        tools=get_default_tools(enable_browser=False),
+        tools=tools,
         system_prompt_kwargs={"cli_mode": True},
         condenser=None,
+        **extra,
     )
 
 
@@ -269,7 +278,8 @@ async def run_rollout(task: Task, config: RolloutConfig) -> dict | TrajectoryCol
         task.max_steps = config.max_steps if config.max_steps is not None else 100
 
         agent_init_start = time.perf_counter()
-        agent = prepare_agent(prepare_llm(config))
+        minimal_tools = bool(config.extra.get("minimal_tools", False))
+        agent = prepare_agent(prepare_llm(config), minimal_tools=minimal_tools)
         env = SWERebenchEnv(
             task=task,
             agent=agent,
@@ -284,6 +294,10 @@ async def run_rollout(task: Task, config: RolloutConfig) -> dict | TrajectoryCol
                 config.extra.get("immediate_regression_penalty", False)),
             file_editor_penalty=float(config.extra.get("file_editor_penalty", 0.05)),
             full_localization_when_resolved=bool(config.extra.get("full_localization_when_resolved", False)),
+            p2p_flat_penalty=float(config.extra.get("p2p_flat_penalty", 0.0)),
+            p2p_gate_alpha=float(config.extra.get("p2p_gate_alpha", 0.0)),
+            test_execution_backend=config.extra.get("test_execution_backend", "modal"),
+            test_execution_server_url=config.extra.get("test_execution_server_url"),
             reward_artifact_dir=config.output_dir,
         )
         agent_init_s = time.perf_counter() - agent_init_start
